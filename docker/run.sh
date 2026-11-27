@@ -8,7 +8,8 @@
 #       grid = 1920x1080, scene MuJoCo + RViz (TF, FK) + camera + detection : ce que demande le prof
 #                          main : vue 3D MuJoCo seule (pick_place_sim_main.mp4)
 #                          rviz : vue RViz (TF + FK du TCP, pick_place_rviz.mp4), rviz2 tourne sans ecran dans le conteneur
-#   ./run.sh video-ouija ["question"] [REPONSE]  simu ouija + video de la reponse epelee dans ros2_ws/rec/ouija_demo.mp4
+#   ./run.sh video-ouija ["question"] [REPONSE] [grid]  simu ouija + video de la reponse epelee dans ros2_ws/rec/ouija_demo.mp4
+#                          (grid : 2x2 MuJoCo, RViz TF + FK, camera, detection -> ros2_ws/rec/ouija_grid.mp4, video de rendu)
 #   ./run.sh video-reel ["question"] [REPONSE|LLM]  VRAI ROBOT (valeurs du .env) : video 1920x1080 RViz + camera +
 #                          detection pendant que le bras epelle REPONSE (LLM : la question passe par ollama)
 #                          -> ros2_ws/rec/ouija_reel.mp4. Filmer la scene au telephone en meme temps.
@@ -133,8 +134,9 @@ case "${1:-}" in
            docker compose exec control bash -lc "$ROS_SRC && python3 /ros2_ws/tools/record_ouija.py /ros2_ws/rec/ouija_reel.mp4 \"${2:-Qui est le meilleur groupe ?}\" \"${3:-NOUS}\" --real $flag"
            echo ">> video : $(cd .. && pwd)/ros2_ws/rec/ouija_reel.mp4" ;;
     video-ouija) start ouija
-           docker compose exec control bash -lc "$ROS_SRC && python3 /ros2_ws/tools/record_ouija.py /ros2_ws/rec/ouija_demo.mp4 \"${2:-Qui est le meilleur groupe ?}\" \"${3:-NOUS}\""
-           echo ">> video : $(cd .. && pwd)/ros2_ws/rec/ouija_demo.mp4" ;;
+           out=ouija_demo.mp4; flag=""; [ "${4:-}" = grid ] && { out=ouija_grid.mp4; flag=--grid; }
+           docker compose exec control bash -lc "$ROS_SRC && python3 /ros2_ws/tools/record_ouija.py /ros2_ws/rec/$out \"${2:-Qui est le meilleur groupe ?}\" \"${3:-NOUS}\" $flag"
+           echo ">> video : $(cd .. && pwd)/ros2_ws/rec/$out" ;;
     rviz) rviz ;;
     hsv) xhost +local:docker >/dev/null 2>&1 || true
          docker compose --profile real run --rm --no-deps camera bash -lc "source /opt/ros/jazzy/setup.bash && python3 /ros2_ws/tools/hsv_tune.py" ;;

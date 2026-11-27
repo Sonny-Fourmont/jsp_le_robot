@@ -83,6 +83,8 @@ cd docker
                         # (vidéo de rendu : les trois vues exigées dans un seul cadre)
 ./run.sh video 3        # 3 panneaux (3D, caméra, perception) -> ros2_ws/rec/pick_place_sim.mp4
 ./run.sh video-ouija "Qui est le meilleur groupe ?" NOUS   # phase 2 -> ros2_ws/rec/ouija_demo.mp4
+./run.sh video-ouija "Qui est le meilleur groupe ?" NOUS grid   # phase 2 en 2x2 : MuJoCo, RViz (TF + FK), caméra, détection
+                        # -> ros2_ws/rec/ouija_grid.mp4 (vidéo de rendu : les trois vues exigées dans un seul cadre)
 ./run.sh video-reel "Qui est le meilleur groupe ?" NOUS    # phase 2 sur le VRAI robot -> ros2_ws/rec/ouija_reel.mp4
 ./run.sh video-reel "Es-tu vivant ?" LLM                   # idem, la question passe par le LLM (ollama)
 # clip téléphone de la scène à côté de l'enregistrement (son du téléphone gardé, décalage en s optionnel) :

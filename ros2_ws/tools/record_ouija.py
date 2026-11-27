@@ -11,8 +11,11 @@ letter seen under the ring by the perception (/ouija/pointed). The answer is spe
 inside the container (robot model, TF of the gripper, FK marker, letters of the board seen by the
 perception, current target) next to the real camera image and the Ouija perception image, with the
 same caption. Nothing else to do on the real robot: the stack runs as usual (./run.sh video-reel).
+--grid (simulation): 2x2 like record_demo --grid: MuJoCo scene, RViz (URDF, TF, FK, letters of the
+board seen by the perception), camera, Ouija perception, caption bar, 1920x1080. This is the layout
+of the phase 2 deliverable (camera + detection, rviz2 + TF, the scene, captions).
 --ask: the question goes through /ouija/ask (LLM, ollama) instead of spelling the given answer.
-Usage: record_ouija.py [out.mp4] ["question"] [ANSWER] [--real] [--ask]
+Usage: record_ouija.py [out.mp4] ["question"] [ANSWER] [--real] [--grid] [--ask]
 
     docker compose exec control bash -lc "source /opt/ros/jazzy/setup.bash && source /ros2_ws/install/setup.bash \
         && python3 /ros2_ws/tools/record_ouija.py /ros2_ws/rec/ouija_demo.mp4 'Qui est le meilleur groupe ?' NOUS"
@@ -36,8 +39,8 @@ from std_msgs.msg import String
 from tf2_ros import Buffer, TransformListener
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from record_demo import (ARM_JOINTS, ASSETS, FPS, MAIN_H, MAIN_W, TCP_FRAME, URDF_GRIPPER_RANGE,  # noqa: E402
-                         Recorder as DemoRecorder, RvizView, VideoWriter, img_from_msg, panel, text)
+from record_demo import (ARM_JOINTS, ASSETS, FPS, GRID_H, GRID_TITLE_H, GRID_W, MAIN_H, MAIN_W, PW, TCP_FRAME,  # noqa: E402
+                         URDF_GRIPPER_RANGE, Recorder as DemoRecorder, RvizView, VideoWriter, img_from_msg, panel, text)
 
 TITLE = "SO-ARM101  planche Ouija en simulation (MuJoCo + ROS 2)"
 INSET_W, INSET_H = 400, 300
@@ -49,6 +52,10 @@ TITLE_REAL = "SO-ARM101  planche Ouija sur le vrai robot : RViz (URDF + TF + FK)
 R_W, R_H, R_TITLE, R_BAR = 1920, 1080, 40, 126
 RV_W, RV_H = 1312, R_H - R_TITLE - R_BAR  # RViz panel 1312 x 914
 SIDE_W, SIDE_H = R_W - RV_W, (R_H - R_TITLE - R_BAR) // 2  # camera and detection panels 608 x 457
+# --grid (simulation): title band, 2x2 panels of PW x G_PH, Ouija caption bar (R_BAR) below
+GRID_RVIZ_CONFIG = os.environ.get("RVIZ_CONFIG", "/ros2_ws/so101_ouija_grid.rviz")  # so101_real.rviz framed for 960x457
+TITLE_GRID = "SO-ARM101  planche Ouija en simulation : scene MuJoCo, RViz (URDF + TF + FK), camera, detection"
+G_PH = (GRID_H - GRID_TITLE_H - R_BAR) // 2  # 457
 
 
 def strip_accents(s):
@@ -121,6 +128,50 @@ class OuijaDemoNode(Node):
             self.answer = msg.data
 
 
+class OuijaScene:
+    """MuJoCo replay of the Ouija scene: joints from /joint_states, planchette and cube from the
+    simulator's ground truth, rendered off-screen at w x h. Create it in the thread that renders."""
+
+    def __init__(self, w, h):
+        import mujoco
+
+        self.mujoco = mujoco
+        scene = ASSETS / (os.environ.get("SIM_SCENE") or "scene_ouija.xml")
+        self.model = mujoco.MjModel.from_xml_path(str(scene))
+        self.data = mujoco.MjData(self.model)
+        self.renderer = mujoco.Renderer(self.model, height=h, width=w)
+        self.cam = mujoco.MjvCamera()
+        self.cam.type = mujoco.mjtCamera.mjCAMERA_FREE
+        self.cam.lookat[:] = CAM_LOOKAT
+        self.cam.distance, self.cam.azimuth, self.cam.elevation = CAM_DISTANCE, CAM_AZIMUTH, CAM_ELEVATION
+        self.qadr = {j: self.model.joint(j).qposadr[0] for j in ARM_JOINTS + ["gripper"]}
+        self.puck = self.model.joint("planchette_free").qposadr[0]
+        self.cube = (self.model.joint("pickup_object_free").qposadr[0] if mujoco.mj_name2id(
+            self.model, mujoco.mjtObj.mjOBJ_JOINT, "pickup_object_free") >= 0 else None)
+        self.g_lo, self.g_hi = (float(v) for v in self.model.joint("gripper").range)
+
+    def frame(self, q, gt_puck, gt_cube):
+        mujoco, data = self.mujoco, self.data
+        for j in ARM_JOINTS:
+            if j in q:
+                data.qpos[self.qadr[j]] = q[j]
+        if "gripper" in q:
+            u_lo, u_hi = URDF_GRIPPER_RANGE
+            pct = np.clip((q["gripper"] - u_lo) / (u_hi - u_lo), 0.0, 1.0)
+            data.qpos[self.qadr["gripper"]] = self.g_lo + pct * (self.g_hi - self.g_lo)
+        if gt_puck is not None:
+            data.qpos[self.puck : self.puck + 3] = gt_puck
+            data.qpos[self.puck + 3 : self.puck + 7] = (1.0, 0.0, 0.0, 0.0)
+        if self.cube is not None and gt_cube is not None:
+            data.qpos[self.cube : self.cube + 3] = gt_cube
+            data.qpos[self.cube + 3 : self.cube + 7] = (1.0, 0.0, 0.0, 0.0)
+        mujoco.mj_forward(self.model, data)
+        self.renderer.update_scene(data, camera=self.cam)
+        self.renderer.scene.flags[mujoco.mjtRndFlag.mjRND_SHADOW] = 0
+        self.renderer.scene.flags[mujoco.mjtRndFlag.mjRND_REFLECTION] = 0
+        return cv2.cvtColor(self.renderer.render(), cv2.COLOR_RGB2BGR)
+
+
 class Recorder(threading.Thread):
     def __init__(self, node, out, question, answer, layout="sim", rviz=None):
         super().__init__(daemon=True)
@@ -174,25 +225,42 @@ class Recorder(threading.Thread):
             time.sleep(max(0.0, t_start + self.n / FPS - time.monotonic()))
         writer.release()
 
+    def _run_grid(self):
+        """--grid: MuJoCo scene | RViz over camera | Ouija perception, title band above, caption bar below."""
+        scene = OuijaScene(PW, G_PH)
+        writer = VideoWriter(self.out, FPS, GRID_W, GRID_H)
+        y1, y2 = GRID_TITLE_H, GRID_TITLE_H + G_PH
+        t_start = time.monotonic()
+        while not self.stop.is_set():
+            n = self.node
+            with n.lock:
+                q, gt_puck, gt_cube, cam, dbg, fk = dict(n.q), n.gt_puck, n.gt_cube, n.cam, n.dbg, n.fk
+                state, pointed, spelled, verdict = n.state, n.pointed, list(n.spelled), n.verdict
+            frame = np.zeros((GRID_H, GRID_W, 3), np.uint8)
+            frame[y1:y2, :PW] = panel(scene.frame(q, gt_puck, gt_cube), PW, G_PH, "Simulation MuJoCo (verite terrain)")
+            rv = self.rviz.frame() if self.rviz is not None else None
+            if rv is None and self.rviz is None:
+                rv = np.full((G_PH, PW, 3), 40, np.uint8)
+                text(rv, "RViz indisponible (voir /tmp/record_rviz.log)", (PW // 2 - 330, G_PH // 2), 0.8, (160, 160, 160))
+            frame[y1:y2, PW:] = panel(rv, PW, G_PH, "RViz : URDF, TF de la pince, FK du TCP, lettres de la planche (perception)")
+            frame[y2:y2 + G_PH, :PW] = panel(cam, PW, G_PH, "Camera  /external_cam/image_raw", fit=True)
+            frame[y2:y2 + G_PH, PW:] = panel(dbg, PW, G_PH, "Perception  /ouija/debug_image (planche, anneau, lettre)", fit=True)
+            DemoRecorder._fk_lines(frame, fk, n.tcp_from_tf(), PW + 12, y2 - 40)  # bottom of the RViz panel: the raised arm is at the top
+            text(frame, TITLE_GRID, (16, 30), 0.8)
+            self._caption(frame, GRID_W, GRID_H, time.monotonic() - t_start, state, pointed, spelled, verdict, 1000)
+            due = int((time.monotonic() - t_start) * FPS) + 1
+            for _ in range(max(1, due - self.n)):
+                writer.write(frame)
+                self.n += 1
+            time.sleep(max(0.0, t_start + self.n / FPS - time.monotonic()))
+        writer.release()
+
     def run(self):
         if self.layout == "real":
             return self._run_real()
-        import mujoco
-
-        scene = ASSETS / (os.environ.get("SIM_SCENE") or "scene_ouija.xml")
-        model = mujoco.MjModel.from_xml_path(str(scene))
-        data = mujoco.MjData(model)
-        renderer = mujoco.Renderer(model, height=MAIN_H, width=MAIN_W)
-        cam = mujoco.MjvCamera()
-        cam.type = mujoco.mjtCamera.mjCAMERA_FREE
-        cam.lookat[:] = CAM_LOOKAT
-        cam.distance, cam.azimuth, cam.elevation = CAM_DISTANCE, CAM_AZIMUTH, CAM_ELEVATION
-        qadr = {j: model.joint(j).qposadr[0] for j in ARM_JOINTS + ["gripper"]}
-        puck = model.joint("planchette_free").qposadr[0]
-        cube = model.joint("pickup_object_free").qposadr[0] if mujoco.mj_name2id(
-            model, mujoco.mjtObj.mjOBJ_JOINT, "pickup_object_free") >= 0 else None
-        g_lo, g_hi = (float(v) for v in model.joint("gripper").range)
-        u_lo, u_hi = URDF_GRIPPER_RANGE
+        if self.layout == "grid":
+            return self._run_grid()
+        scene = OuijaScene(MAIN_W, MAIN_H)
         writer = VideoWriter(self.out, FPS, MAIN_W, MAIN_H)
         t_start = time.monotonic()
         while not self.stop.is_set():
@@ -200,23 +268,7 @@ class Recorder(threading.Thread):
             with n.lock:
                 q, gt_puck, gt_cube, dbg = dict(n.q), n.gt_puck, n.gt_cube, n.dbg
                 state, pointed, spelled, verdict = n.state, n.pointed, list(n.spelled), n.verdict
-            for j in ARM_JOINTS:
-                if j in q:
-                    data.qpos[qadr[j]] = q[j]
-            if "gripper" in q:
-                pct = np.clip((q["gripper"] - u_lo) / (u_hi - u_lo), 0.0, 1.0)
-                data.qpos[qadr["gripper"]] = g_lo + pct * (g_hi - g_lo)
-            if gt_puck is not None:
-                data.qpos[puck : puck + 3] = gt_puck
-                data.qpos[puck + 3 : puck + 7] = (1.0, 0.0, 0.0, 0.0)
-            if cube is not None and gt_cube is not None:
-                data.qpos[cube : cube + 3] = gt_cube
-                data.qpos[cube + 3 : cube + 7] = (1.0, 0.0, 0.0, 0.0)
-            mujoco.mj_forward(model, data)
-            renderer.update_scene(data, camera=cam)
-            renderer.scene.flags[mujoco.mjtRndFlag.mjRND_SHADOW] = 0
-            renderer.scene.flags[mujoco.mjtRndFlag.mjRND_REFLECTION] = 0
-            frame = cv2.cvtColor(renderer.render(), cv2.COLOR_RGB2BGR)
+            frame = scene.frame(q, gt_puck, gt_cube)
 
             # inset: Ouija perception image (board, ring, letter under the ring)
             if dbg is not None:
@@ -237,8 +289,10 @@ class Recorder(threading.Thread):
 def main():
     args = [a for a in sys.argv[1:] if not a.startswith("--")]
     real = "--real" in sys.argv or os.environ.get("USE_SIM", "true").lower() != "true"
+    grid = "--grid" in sys.argv and not real  # simulation only: the real layout already has RViz
     use_llm = "--ask" in sys.argv
-    out = args[0] if args else ("/ros2_ws/rec/ouija_reel.mp4" if real else "/ros2_ws/rec/ouija_demo.mp4")
+    out = args[0] if args else ("/ros2_ws/rec/ouija_reel.mp4" if real else
+                                "/ros2_ws/rec/ouija_grid.mp4" if grid else "/ros2_ws/rec/ouija_demo.mp4")
     question = args[1] if len(args) > 1 else "Qui est le meilleur groupe ?"
     answer = "" if use_llm else (args[2] if len(args) > 2 else "NOUS").upper()
     Path(out).parent.mkdir(parents=True, exist_ok=True)
@@ -261,11 +315,12 @@ def main():
         return
 
     rviz = None
-    if real:
+    if real or grid:
         if node.cam is None:
             print("warning: no /external_cam/image_raw yet, the camera panel will wait", flush=True)
         try:
-            rviz = RvizView(RV_W, RV_H, REAL_RVIZ_CONFIG, FPS)
+            rviz = (RvizView(RV_W, RV_H, REAL_RVIZ_CONFIG, FPS) if real
+                    else RvizView(PW, G_PH, GRID_RVIZ_CONFIG, FPS))
             print(f"rviz2 on virtual display {rviz.display}, waiting for the first frame...", flush=True)
             rviz.wait_ready()
         except Exception as exc:  # noqa: BLE001 - never lose the demo for the RViz panel
@@ -274,7 +329,7 @@ def main():
                 rviz.close()
             rviz = None
     try:
-        rec = Recorder(node, out, question, answer, "real" if real else "sim", rviz)
+        rec = Recorder(node, out, question, answer, "real" if real else "grid" if grid else "sim", rviz)
         rec.start()
         time.sleep(3.0)
         req = Ask.Request()
